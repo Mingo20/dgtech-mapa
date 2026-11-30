@@ -33,27 +33,55 @@
   }
   function clon(o) { try { return JSON.parse(JSON.stringify(o)); } catch (e) { return o; } }
 
+  /* Ninguna llamada a Puter puede dejar la interfaz esperando: si tarda, se
+     responde con lo local y la nube se reintenta en la siguiente lectura. */
+  function conLimite(fn, ms, porDefecto) {
+    return new Promise(function (ok) {
+      var hecho = false;
+      var t = setTimeout(function () { if (!hecho) { hecho = true; ok(porDefecto); } }, ms);
+      var cerrar = function (v) { if (!hecho) { hecho = true; clearTimeout(t); ok(v); } };
+      /* la llamada va dentro de una promesa: si Puter lanza de forma sincrona
+         (por ejemplo sin sesion), se trata como fallo y no rompe la app */
+      Promise.resolve().then(fn).then(cerrar).catch(function () { cerrar(porDefecto); });
+    });
+  }
+
   function hayPuter() { return !!(global.puter && global.puter.kv); }
+
+  /* ¿hay sesión de Puter? Se recuerda 30 s para no preguntar en cada lectura. */
+  var nube = null, nubeCuando = 0;
+  function enNube() {
+    if (nube !== null && Date.now() - nubeCuando < 30000) return Promise.resolve(nube);
+    if (!hayPuter()) { nube = false; nubeCuando = Date.now(); return Promise.resolve(false); }
+    return conLimite(function () { return global.puter.auth.isSignedIn(); }, 1500, false).then(function (v) {
+      nube = !!v; nubeCuando = Date.now(); return nube;
+    });
+  }
 
   /* ---------------- almacén compartido ---------------- */
   function get(k, def) {
     if (cache[k] !== undefined) return Promise.resolve(clon(cache[k]));
     var local = leerLocal(k, def);
-    if (!hayPuter()) { cache[k] = local; return Promise.resolve(clon(local)); }
-    return global.puter.kv.get(k).then(function (v) {
-      var dato = (v === undefined || v === null || v === '') ? local : v;
-      if (typeof dato === 'string') { try { dato = JSON.parse(dato); } catch (e) { dato = local; } }
-      cache[k] = dato;
-      guardarLocal(k, dato);
-      return clon(dato);
-    }).catch(function () { cache[k] = local; return clon(local); });
+    return enNube().then(function (nube) {
+      if (!nube) { cache[k] = local; return clon(local); }
+      return conLimite(function () { return global.puter.kv.get(k); }, 2500, null).then(function (v) {
+        if (v === undefined || v === null || v === '') return clon(local); /* sin cache: se reintenta luego */
+        var dato = v;
+        if (typeof dato === 'string') { try { dato = JSON.parse(dato); } catch (e) { dato = local; } }
+        cache[k] = dato;
+        guardarLocal(k, dato);
+        return clon(dato);
+      });
+    });
   }
 
   function set(k, v) {
     cache[k] = v;
     guardarLocal(k, v);
-    if (!hayPuter()) return Promise.resolve(v);
-    return global.puter.kv.set(k, JSON.stringify(v)).then(function () { return v; }).catch(function () { return v; });
+    return enNube().then(function (nube) {
+      if (!nube) return v;
+      return conLimite(function () { return global.puter.kv.set(k, JSON.stringify(v)); }, 3000, null).then(function () { return v; });
+    });
   }
 
   /* ---------------- bus de eventos ---------------- */
@@ -76,9 +104,9 @@
   /* ---------------- identidad y permisos ---------------- */
   function sesion() {
     if (!global.puter || !global.puter.auth) return Promise.resolve({ conectado: false });
-    return Promise.resolve(global.puter.auth.isSignedIn()).then(function (si) {
+    return conLimite(function () { return global.puter.auth.isSignedIn(); }, 2200, false).then(function (si) {
       if (!si) return { conectado: false };
-      return Promise.resolve(global.puter.auth.getUser()).then(function (u) {
+      return conLimite(function () { return global.puter.auth.getUser(); }, 2200, null).then(function (u) {
         return { conectado: true, usuario: u && (u.username || u.email) || 'Tu cuenta', bruto: u };
       }).catch(function () { return { conectado: true, usuario: 'Tu cuenta' }; });
     }).catch(function () { return { conectado: false }; });
